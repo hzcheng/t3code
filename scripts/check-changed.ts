@@ -332,7 +332,13 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly timeout: Option.Option<number>;
   readonly compact: boolean;
   readonly format: boolean;
+  readonly testShard: Option.Option<string>;
+  readonly live: boolean;
 }) {
+  if (Option.isSome(input.testShard)) {
+    const [index, count] = input.testShard.value.split("/").map(Number);
+    if (index! > count!) return yield* Effect.fail("test-shard index must not exceed its count");
+  }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -424,7 +430,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     };
     const keyHash = NodeCrypto.createHash("sha256");
     // CI changes test behavior (vite.config.ts rejects .only under CI).
-    keyHash.update(`${process.version}\0${base}\0${ci}\0`);
+    keyHash.update(
+      `${process.version}\0${base}\0${ci}\0${Option.getOrElse(input.testShard, () => "")}\0`,
+    );
     for (const category of Object.keys(INPUT_CATEGORY_LABELS) as ReadonlyArray<InputCategory>) {
       keyHash.update(`${category}:${categories[category]}\0`);
     }
@@ -457,10 +465,17 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
             forceKillAfter: "5 seconds",
           }),
         );
-        const [output, exitCode] = yield* Effect.all(
-          [Stream.mkString(Stream.decodeText(handle.all)), handle.exitCode],
-          { concurrency: 2 },
-        );
+        const text = Stream.decodeText(handle.all);
+        const outputStream = input.live
+          ? text.pipe(
+              Stream.tap((chunk) => Console.log(chunk.trimEnd())),
+              Stream.runDrain,
+              Effect.as(""),
+            )
+          : Stream.mkString(text);
+        const [output, exitCode] = yield* Effect.all([outputStream, handle.exitCode], {
+          concurrency: 2,
+        });
         return { ok: exitCode === 0, output };
       }),
     ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
@@ -516,6 +531,13 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
   const { vitestTests, nodeTests } = splitTests(tests);
+  const shardTests = Option.match(input.testShard, {
+    onNone: () => vitestTests,
+    onSome: (shard) => {
+      const [index, count] = shard.split("/").map(Number);
+      return vitestTests.toSorted().filter((_, offset) => offset % count! === index! - 1);
+    },
+  });
 
   // React Compiler coverage compiles every client source file, so run only the
   // changed files' cases, in one extra step: a -t filter in the main test step
@@ -655,14 +677,14 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         ]
       : []),
     // From the repo root, the root vite.config.ts hands each file to its package's config.
-    ...(vitestTests.length > 0
+    ...(shardTests.length > 0
       ? [
           {
-            ...command(`test (${vitestTests.length} files)`, [
+            ...command(`test (${shardTests.length} files)`, [
               "test",
               "run",
               "--passWithNoTests",
-              ...vitestTests,
+              ...shardTests,
             ]),
             serial: true,
           },
@@ -763,6 +785,15 @@ export const checkChangedCommand = Command.make(
         "Seconds before a step is killed; also CHECK_CHANGED_TIMEOUT. Defaults to 900.",
       ),
       Flag.optional,
+    ),
+    testShard: Flag.String("test-shard").pipe(
+      Flag.withSchema(Schema.String.check(Schema.isPattern(/^[1-9]\d*\/[1-9]\d*$/))),
+      Flag.withDescription("Run this Vitest shard (index/count); all shards must pass together."),
+      Flag.optional,
+    ),
+    live: Flag.Boolean("live").pipe(
+      Flag.withDescription("Stream command output as it arrives, including before a timeout."),
+      Flag.withDefault(false),
     ),
     compact: Flag.Boolean("compact").pipe(
       Flag.withDescription(
