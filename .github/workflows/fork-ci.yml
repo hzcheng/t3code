@@ -15,21 +15,42 @@ concurrency:
 
 jobs:
   check:
-    name: Fork checks
+    name: Fork shard ${{ matrix.shard }}/8
     if: github.repository == 'hzcheng/t3code'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
       - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
         with:
+          node-version-file: package.json
           run-install: false
       - run: vp install --frozen-lockfile
       - run: vp exec playwright install --with-deps chromium
         working-directory: apps/web
+      - name: Prepare desktop test dependencies
+        run: |
+          sudo apt-get install -y libsecret-1-dev pkg-config
+          vp run --filter @t3tools/desktop ensure:electron
       - name: Check changed files
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: vp run check:changed "$BASE_SHA"
+        run: vp run check:changed "$BASE_SHA" --test-shard ${{ matrix.shard }}/8 --live
+
+  result:
+    name: Fork checks
+    if: always() && github.repository == 'hzcheng/t3code'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every shard to pass
+        env:
+          RESULT: ${{ needs.check.result }}
+        run: test "$RESULT" = success
