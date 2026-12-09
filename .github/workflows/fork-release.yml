@@ -91,7 +91,7 @@ jobs:
   release:
     needs: [validate, linux_cli]
     if: github.repository == 'hzcheng/t3code'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     permissions:
       contents: write
@@ -111,6 +111,13 @@ jobs:
       - run: vp install --frozen-lockfile
       - name: Configure public Connect defaults
         run: cp .env.example .env
+      - name: Verify Apple Speech build toolchain
+        run: |
+          xcodebuild -version
+          xcrun swiftc --version
+          sdk_version=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK: $sdk_version"
+          [[ "${sdk_version%%.*}" -ge 26 ]]
       - name: Build macOS arm64
         run: vp run dist:desktop:dmg:arm64
       - name: Verify packaged app signatures
