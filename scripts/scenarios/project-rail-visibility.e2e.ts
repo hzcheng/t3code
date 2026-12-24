@@ -11,9 +11,26 @@ test(
       ".git/config": '[remote "origin"]\n  url = https://github.com/scenario/aaa-rail-shared.git\n',
     };
     await t3.project("shared-1", repository);
-    for (const title of ["rail-b", "rail-c", "rail-d"]) await t3.project(title);
+    const railB = await t3.project("rail-b");
+    const railC = await t3.project("rail-c");
+    await t3.project("rail-d");
     await t3.project("shared-2", repository);
     await t3.project("shared-3", repository);
+    const railBOlder = await t3.thread({
+      project: railB,
+      title: "rail-b older thread",
+      messages: ["First"],
+    });
+    const railBNewer = await t3.thread({
+      project: railB,
+      title: "rail-b newer thread",
+      messages: ["Second"],
+    });
+    const railCThread = await t3.thread({
+      project: railC,
+      title: "rail-c thread",
+      messages: ["Other project"],
+    });
     await t3.open();
 
     const openMachinePopover = () =>
@@ -44,11 +61,19 @@ test(
     await expect(more).toHaveAttribute("aria-expanded", "true");
     await expect(rail.getByRole("button", /^rail-b/)).toBeVisible();
 
-    // Selecting a project shows the active scope bar below search; clearing returns to All projects.
+    // Selecting a project shows the active scope bar below search; switching away and back
+    // restores the last focused thread in that project instead of jumping to the newest thread.
     await rail.getByRole("button", /^rail-b/).tap();
     const scopeBar = browser.locator('[data-testid="sidebar-active-scope-bar"]');
     await expect(scopeBar).toBeVisible();
+    await expect.poll(() => browser.url()).toContain(encodeURIComponent(railBNewer.threadId));
     await app.screenshot("active-scope-bar");
+    await screen.getByRole("button", /rail-b older thread/).tap();
+    await expect.poll(() => browser.url()).toContain(encodeURIComponent(railBOlder.threadId));
+    await rail.getByRole("button", /^rail-c/).tap();
+    await expect.poll(() => browser.url()).toContain(encodeURIComponent(railCThread.threadId));
+    await rail.getByRole("button", /^rail-b/).tap();
+    await expect.poll(() => browser.url()).toContain(encodeURIComponent(railBOlder.threadId));
     await screen.getByRole("button", "Clear project filter", { exact: true }).tap();
     await expect(scopeBar).toBeHidden();
 

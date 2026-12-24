@@ -2,8 +2,11 @@ import type {
   EnvironmentId,
   ProjectId,
   ScopedProjectRef,
+  ScopedThreadRef,
   SidebarThreadSortOrder,
+  ThreadId,
 } from "@t3tools/contracts";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { machineScopedProjectKey } from "@t3tools/client-runtime/state/project-grouping";
 import {
@@ -12,6 +15,8 @@ import {
 } from "@t3tools/client-runtime/state/thread-settled";
 import { sortThreads, type ThreadSortInput } from "@t3tools/client-runtime/state/thread-sort";
 import { hasUnseenCompletion } from "@t3tools/client-runtime/state/thread-status";
+import type { DraftId } from "../composerDraftStore";
+import type { ProjectRailLastTarget } from "../projectRailStore";
 import {
   activeMachineProject,
   type SidebarProjectSnapshot,
@@ -392,12 +397,13 @@ export function resolveAdjacentProjectKey(input: {
 }
 
 export interface ProjectRailNavigableThread extends ThreadSortInput, ThreadSnoozeShell {
-  readonly id: string;
+  readonly id: ThreadId;
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
   readonly archivedAt: string | null;
   readonly deletedAt: string | null;
   readonly settledOverride?: "settled" | "active" | null | undefined;
+  readonly handoff?: { readonly state: string } | null | undefined;
 }
 
 /**
@@ -422,9 +428,103 @@ export function selectRailTargetThread<T extends ProjectRailNavigableThread>(inp
     (thread) =>
       thread.archivedAt === null &&
       thread.deletedAt === null &&
+      thread.handoff?.state !== "departed" &&
       thread.settledOverride !== "settled" &&
       !effectiveSnoozed(thread, { now }) &&
       memberProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
   );
   return sortThreads(candidates, input.sortOrder)[0] ?? null;
+}
+
+export type ProjectRailNavigationTarget =
+  | { readonly kind: "thread"; readonly threadRef: ScopedThreadRef }
+  | { readonly kind: "draft"; readonly draftId: DraftId }
+  | { readonly kind: "new" };
+
+/**
+ * Restores the last focused session for a rail project when it is still openable
+ * in the project's visible thread list (including settled, snoozed, non-empty
+ * drafts, and promoted drafts), falling back to the top active thread for first
+ * visits or after archival/deletion/handoff departure.
+ */
+export function resolveRailNavigationTarget(input: {
+  readonly memberProjectRefs: ReadonlyArray<ScopedProjectRef>;
+  readonly rememberedTarget: ProjectRailLastTarget | undefined;
+  readonly visibleThreads: ReadonlyArray<ProjectRailNavigableThread>;
+  readonly draftThreadsById?: Readonly<
+    Record<
+      string,
+      {
+        readonly environmentId: EnvironmentId;
+        readonly projectId: ProjectId;
+        readonly promotedTo?: ScopedThreadRef | null;
+      }
+    >
+  >;
+  readonly promotedDraftRedirects?: Readonly<Record<string, ScopedThreadRef>>;
+  readonly hasDraftContent?: (draftId: DraftId) => boolean;
+  readonly sortOrder: SidebarThreadSortOrder;
+  readonly now?: string;
+}): ProjectRailNavigationTarget {
+  const memberProjectKeys = new Set(
+    input.memberProjectRefs.map(
+      (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}`,
+    ),
+  );
+  const findOpenableMemberThread = (environmentId: EnvironmentId, threadId: ThreadId) =>
+    input.visibleThreads.find(
+      (thread) =>
+        thread.environmentId === environmentId &&
+        thread.id === threadId &&
+        thread.archivedAt === null &&
+        thread.deletedAt === null &&
+        thread.handoff?.state !== "departed" &&
+        memberProjectKeys.has(`${thread.environmentId}:${thread.projectId}`),
+    );
+
+  const remembered = input.rememberedTarget;
+  if (remembered?.kind === "thread") {
+    const match = findOpenableMemberThread(remembered.environmentId, remembered.threadId);
+    if (match) {
+      return {
+        kind: "thread",
+        threadRef: scopeThreadRef(match.environmentId, match.id),
+      };
+    }
+  } else if (remembered?.kind === "draft") {
+    const draft = input.draftThreadsById?.[remembered.draftId];
+    const promotedTo = draft?.promotedTo ?? input.promotedDraftRedirects?.[remembered.draftId];
+    if (promotedTo) {
+      const promoted = findOpenableMemberThread(promotedTo.environmentId, promotedTo.threadId);
+      if (promoted) {
+        return {
+          kind: "thread",
+          threadRef: scopeThreadRef(promoted.environmentId, promoted.id),
+        };
+      }
+    } else if (
+      draft &&
+      memberProjectKeys.has(`${draft.environmentId}:${draft.projectId}`) &&
+      (input.hasDraftContent?.(remembered.draftId) ?? true)
+    ) {
+      return {
+        kind: "draft",
+        draftId: remembered.draftId,
+      };
+    }
+  }
+
+  const latestThread = selectRailTargetThread({
+    memberProjectRefs: input.memberProjectRefs,
+    visibleThreads: input.visibleThreads,
+    sortOrder: input.sortOrder,
+    ...(input.now === undefined ? {} : { now: input.now }),
+  });
+  if (latestThread) {
+    return {
+      kind: "thread",
+      threadRef: scopeThreadRef(latestThread.environmentId, latestThread.id),
+    };
+  }
+  return { kind: "new" };
 }

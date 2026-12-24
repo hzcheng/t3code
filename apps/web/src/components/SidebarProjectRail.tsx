@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
+import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 import type {
   EnvironmentId,
   EnvironmentMachineKind,
@@ -23,14 +24,17 @@ import {
 import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useStableCallback } from "../hooks/useStableCallback";
 import {
+  getRememberedProjectRailTarget,
   reconcileProjectRailVisibility,
+  rememberProjectRailTarget,
   useProjectRailStore,
   type MachineRailPreferences,
+  type ProjectRailLastTarget,
 } from "../projectRailStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import type { SidebarProjectSnapshot } from "../sidebarProjectGrouping";
 import { projectSnapshotEnvironmentIdsAtom } from "../state/projects";
-import { buildThreadRouteParams } from "../threadRoutes";
+import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
 import { useUiStateStore } from "../uiStateStore";
 import { resolveThreadLastVisitedAt } from "./Sidebar.logic";
 import { ProjectRail } from "./ProjectRail";
@@ -40,7 +44,7 @@ import {
   buildProjectRailSelection,
   moveProjectRailKeyToTop,
   resolveAdjacentProjectKey,
-  selectRailTargetThread,
+  resolveRailNavigationTarget,
   type ProjectRailDirection,
   type ProjectRailEntry,
 } from "./ProjectRail.logic";
@@ -182,16 +186,72 @@ function resolveRouteProjectKey(
   routeThreadRef: ScopedThreadRef | null,
   threads: readonly EnvironmentThreadShell[],
 ): string | null {
+  if (routeThreadRef) {
+    const listedRef = resolveListedAncestorThreadRef(routeThreadRef, threads);
+    const shell = threads.find(
+      (thread) =>
+        thread.environmentId === listedRef.environmentId && thread.id === listedRef.threadId,
+    );
+    if (shell) return `${shell.environmentId}:${shell.projectId}`;
+  }
   if (routeDraftThread) {
     return `${routeDraftThread.environmentId}:${routeDraftThread.projectId}`;
   }
-  if (!routeThreadRef) return null;
-  const shell = threads.find(
-    (thread) =>
-      thread.environmentId === routeThreadRef.environmentId &&
-      thread.id === routeThreadRef.threadId,
-  );
-  return shell ? `${shell.environmentId}:${shell.projectId}` : null;
+  return null;
+}
+
+function resolveCurrentRailRouteTarget(input: {
+  readonly railEntries: readonly ProjectRailEntry<SidebarProjectSnapshot>[];
+  readonly routeDraftIdForRows: DraftId | null;
+  readonly routeDraftThread: SidebarProjectRailProps["routeDraftThread"];
+  readonly routeThreadRef: ScopedThreadRef | null;
+  readonly threads: readonly EnvironmentThreadShell[];
+}): {
+  readonly routeProjectKey: string;
+  readonly projectKey: string;
+  readonly target: ProjectRailLastTarget;
+} | null {
+  if (input.routeThreadRef) {
+    const listedRef = resolveListedAncestorThreadRef(input.routeThreadRef, input.threads);
+    const shell = input.threads.find(
+      (thread) =>
+        thread.environmentId === listedRef.environmentId && thread.id === listedRef.threadId,
+    );
+    if (shell) {
+      if (shell.handoff?.state === "departed") return null;
+      const routeProjectKey = `${shell.environmentId}:${shell.projectId}`;
+      const ownerEntry = input.railEntries.find((entry) =>
+        entry.group.memberProjectRefs.some(
+          (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}` === routeProjectKey,
+        ),
+      );
+      if (!ownerEntry) return null;
+      return {
+        routeProjectKey,
+        projectKey: ownerEntry.key,
+        target: {
+          kind: "thread",
+          environmentId: listedRef.environmentId,
+          threadId: listedRef.threadId,
+        },
+      };
+    }
+  }
+  if (input.routeDraftThread && input.routeDraftIdForRows) {
+    const routeProjectKey = `${input.routeDraftThread.environmentId}:${input.routeDraftThread.projectId}`;
+    const ownerEntry = input.railEntries.find((entry) =>
+      entry.group.memberProjectRefs.some(
+        (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}` === routeProjectKey,
+      ),
+    );
+    if (!ownerEntry) return null;
+    return {
+      routeProjectKey,
+      projectKey: ownerEntry.key,
+      target: { kind: "draft", draftId: input.routeDraftIdForRows },
+    };
+  }
+  return null;
 }
 
 function openRailProjectGroup(input: {
@@ -204,6 +264,7 @@ function openRailProjectGroup(input: {
   readonly setOpenMobile: (open: boolean) => void;
   readonly setProjectScopeKeys: (keys: readonly string[]) => void;
   readonly toggleProjectScopeKey: SidebarProjectRailProps["toggleProjectScopeKey"];
+  readonly routeDraftIdForRows: DraftId | null;
   readonly routeDraftThread: SidebarProjectRailProps["routeDraftThread"];
   readonly routeThreadRef: ScopedThreadRef | null;
   readonly threads: readonly EnvironmentThreadShell[];
@@ -223,6 +284,16 @@ function openRailProjectGroup(input: {
     input.toggleProjectScopeKey(group.projectKey, entry.environmentId, visibleEnvironmentIds);
     return;
   }
+  const currentRouteTarget = resolveCurrentRailRouteTarget({
+    railEntries: input.railEntries,
+    routeDraftIdForRows: input.routeDraftIdForRows,
+    routeDraftThread: input.routeDraftThread,
+    routeThreadRef: input.routeThreadRef,
+    threads: input.threads,
+  });
+  if (currentRouteTarget) {
+    rememberProjectRailTarget(currentRouteTarget.projectKey, currentRouteTarget.target);
+  }
   if (!(
     input.chosenProjectScopeKeys.length === 1 && input.chosenProjectScopeKeys[0] === scopeKey
   )) {
@@ -233,23 +304,43 @@ function openRailProjectGroup(input: {
       (projectRef) => `${projectRef.environmentId}:${projectRef.projectId}`,
     ),
   );
-  const routeProjectKey = resolveRouteProjectKey(
-    input.routeDraftThread,
-    input.routeThreadRef,
-    input.threads,
-  );
+  const routeProjectKey =
+    currentRouteTarget?.routeProjectKey ??
+    resolveRouteProjectKey(input.routeDraftThread, input.routeThreadRef, input.threads);
   // Rescoping must not yank the main view when it already shows this project.
   if (routeProjectKey !== null && memberProjectKeys.has(routeProjectKey)) return;
-  const latestThread = selectRailTargetThread({
+  const draftStore = useComposerDraftStore.getState();
+  const target = resolveRailNavigationTarget({
     memberProjectRefs: group.memberProjectRefs,
+    rememberedTarget: getRememberedProjectRailTarget(scopeKey),
     visibleThreads: input.railThreads,
+    draftThreadsById: draftStore.draftThreadsByThreadKey,
+    promotedDraftRedirects: draftStore.promotedDraftRedirects,
+    hasDraftContent: (draftId) =>
+      composerDraftHasUserContent(draftStore.draftsByThreadKey[draftId]),
     sortOrder: input.sidebarThreadSortOrder,
   });
   if (input.isMobile) input.setOpenMobile(false);
-  if (latestThread) {
+  if (target.kind === "thread") {
+    rememberProjectRailTarget(scopeKey, {
+      kind: "thread",
+      environmentId: target.threadRef.environmentId,
+      threadId: target.threadRef.threadId,
+    });
     void input.router.navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(latestThread.environmentId, latestThread.id)),
+      params: buildThreadRouteParams(target.threadRef),
+    });
+    return;
+  }
+  if (target.kind === "draft") {
+    rememberProjectRailTarget(scopeKey, {
+      kind: "draft",
+      draftId: target.draftId,
+    });
+    void input.router.navigate({
+      to: "/draft/$draftId",
+      params: buildDraftThreadRouteParams(target.draftId),
     });
     return;
   }
@@ -327,6 +418,7 @@ export function navigateAdjacentRailProject(
     setOpenMobile: input.setOpenMobile,
     setProjectScopeKeys: input.setProjectScopeKeys,
     toggleProjectScopeKey: input.toggleProjectScopeKey,
+    routeDraftIdForRows: input.routeDraftIdForRows,
     routeDraftThread: input.routeDraftThread,
     routeThreadRef: input.routeThreadRef,
     threads: input.threads,
@@ -394,10 +486,49 @@ export const SidebarProjectRail = memo(function SidebarProjectRail(input: Sideba
     entries: railEntries,
   });
 
+  const currentRouteTarget = resolveCurrentRailRouteTarget({
+    railEntries,
+    routeDraftIdForRows: input.routeDraftIdForRows,
+    routeDraftThread: input.routeDraftThread,
+    routeThreadRef: input.routeThreadRef,
+    threads: input.threads,
+  });
+  const rememberedProjectKey = currentRouteTarget?.projectKey ?? null;
+  const rememberedKind = currentRouteTarget?.target.kind ?? null;
+  const rememberedEnvironmentId =
+    currentRouteTarget?.target.kind === "thread" ? currentRouteTarget.target.environmentId : null;
+  const rememberedThreadId =
+    currentRouteTarget?.target.kind === "thread" ? currentRouteTarget.target.threadId : null;
+  const rememberedDraftId =
+    currentRouteTarget?.target.kind === "draft" ? currentRouteTarget.target.draftId : null;
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Persist first-seen project visibility as environment snapshots arrive.
   useEffect(() => {
     useProjectRailStore.getState().reconcile(railGroups, snapshotEnvironmentIds);
   }, [railGroups, snapshotEnvironmentIds]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Remember the last focused session per rail project across route navigations outside the rail.
+  useEffect(() => {
+    if (!rememberedProjectKey || !rememberedKind) return;
+    if (rememberedKind === "thread" && rememberedEnvironmentId && rememberedThreadId) {
+      rememberProjectRailTarget(rememberedProjectKey, {
+        kind: "thread",
+        environmentId: rememberedEnvironmentId,
+        threadId: rememberedThreadId,
+      });
+    } else if (rememberedKind === "draft" && rememberedDraftId) {
+      rememberProjectRailTarget(rememberedProjectKey, {
+        kind: "draft",
+        draftId: rememberedDraftId,
+      });
+    }
+  }, [
+    rememberedProjectKey,
+    rememberedKind,
+    rememberedEnvironmentId,
+    rememberedThreadId,
+    rememberedDraftId,
+  ]);
 
   const setRailGroupsVisible = useStableCallback(
     (entries: Readonly<typeof railEntries>, visible: boolean) => {
@@ -468,6 +599,7 @@ export const SidebarProjectRail = memo(function SidebarProjectRail(input: Sideba
         setOpenMobile: input.setOpenMobile,
         setProjectScopeKeys: input.setProjectScopeKeys,
         toggleProjectScopeKey: input.toggleProjectScopeKey,
+        routeDraftIdForRows: input.routeDraftIdForRows,
         routeDraftThread: input.routeDraftThread,
         routeThreadRef: input.routeThreadRef,
         threads: input.threads,
