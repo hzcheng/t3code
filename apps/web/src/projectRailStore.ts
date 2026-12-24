@@ -1,8 +1,36 @@
-import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedProjectRef, ThreadId } from "@t3tools/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
+import type { DraftId } from "./composerDraftStore";
 import { resolveStorage } from "./lib/storage";
+
+export type ProjectRailLastTarget =
+  | {
+      readonly kind: "thread";
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }
+  | {
+      readonly kind: "draft";
+      readonly draftId: DraftId;
+    };
+
+const lastTargetByProjectKey = new Map<string, ProjectRailLastTarget>();
+
+export function rememberProjectRailTarget(projectKey: string, target: ProjectRailLastTarget): void {
+  lastTargetByProjectKey.set(projectKey, target);
+}
+
+export function getRememberedProjectRailTarget(
+  projectKey: string,
+): ProjectRailLastTarget | undefined {
+  return lastTargetByProjectKey.get(projectKey);
+}
+
+export function clearRememberedProjectRailTargets(): void {
+  lastTargetByProjectKey.clear();
+}
 
 export type MachineRailPreferences = {
   readonly initialized: boolean;

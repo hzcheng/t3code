@@ -1,5 +1,6 @@
-import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, SourceControlProviderKind, ThreadId } from "@t3tools/contracts";
 import { machineScopedProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import type { DraftId } from "../composerDraftStore";
 import {
   buildSidebarProjectSnapshots,
   resolveScopedProjectGroups,
@@ -17,6 +18,7 @@ import {
   moveProjectRailKeyToTop,
   reorderProjectRailKeys,
   resolveAdjacentProjectKey,
+  resolveRailNavigationTarget,
   rollupProjectRailActivity,
   selectRailTargetThread,
   type ProjectRailThreadInput,
@@ -574,7 +576,7 @@ describe("selectRailTargetThread", () => {
     id: string,
     overrides: Partial<Parameters<typeof selectRailTargetThread>[0]["visibleThreads"][number]> = {},
   ) => ({
-    id,
+    id: ThreadId.make(id),
     environmentId: localEnvironmentId,
     projectId: ProjectId.make("project-a"),
     archivedAt: null,
@@ -632,5 +634,228 @@ describe("selectRailTargetThread", () => {
         now,
       }),
     ).toBeNull();
+  });
+
+  it("restores the remembered thread (even older or settled) and falls back when archived, deleted, or departed", () => {
+    const memberProjectRefs = [
+      { environmentId: localEnvironmentId, projectId: ProjectId.make("project-a") },
+      { environmentId: localEnvironmentId, projectId: ProjectId.make("project-a-wt") },
+    ];
+    const newest = makeNavigableThread("newest", { updatedAt: "2026-06-01T11:00:00.000Z" });
+    const older = makeNavigableThread("older", { updatedAt: "2026-06-01T09:00:00.000Z" });
+    const worktreeMember = makeNavigableThread("worktree-member", {
+      projectId: ProjectId.make("project-a-wt"),
+      updatedAt: "2026-06-01T08:45:00.000Z",
+    });
+    const settled = makeNavigableThread("settled", {
+      updatedAt: "2026-06-01T08:30:00.000Z",
+      settledOverride: "settled",
+    });
+    const archived = makeNavigableThread("archived", {
+      archivedAt: "2026-06-01T10:00:00.000Z",
+    });
+    const deleted = makeNavigableThread("deleted", {
+      deletedAt: "2026-06-01T10:00:00.000Z",
+    });
+    const departed = makeNavigableThread("departed", {
+      handoff: { state: "departed" },
+    });
+
+    const visibleThreads = [newest, older, worktreeMember, settled, archived, deleted, departed];
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: {
+          kind: "thread",
+          environmentId: localEnvironmentId,
+          threadId: older.id,
+        },
+        visibleThreads,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: older.id },
+    });
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: {
+          kind: "thread",
+          environmentId: localEnvironmentId,
+          threadId: worktreeMember.id,
+        },
+        visibleThreads,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: worktreeMember.id },
+    });
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs: [memberProjectRefs[0]!],
+        rememberedTarget: {
+          kind: "thread",
+          environmentId: localEnvironmentId,
+          threadId: worktreeMember.id,
+        },
+        visibleThreads,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: newest.id },
+    });
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: {
+          kind: "thread",
+          environmentId: localEnvironmentId,
+          threadId: settled.id,
+        },
+        visibleThreads,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: settled.id },
+    });
+
+    for (const staleThread of [archived, deleted, departed]) {
+      expect(
+        resolveRailNavigationTarget({
+          memberProjectRefs,
+          rememberedTarget: {
+            kind: "thread",
+            environmentId: localEnvironmentId,
+            threadId: staleThread.id,
+          },
+          visibleThreads,
+          sortOrder: "updated_at",
+          now,
+        }),
+      ).toEqual({
+        kind: "thread",
+        threadRef: { environmentId: localEnvironmentId, threadId: newest.id },
+      });
+    }
+  });
+
+  it("restores non-empty drafts, follows promoting and finalized drafts, and falls back for empty or moved drafts", () => {
+    const memberProjectRefs = [
+      { environmentId: localEnvironmentId, projectId: ProjectId.make("project-a") },
+    ];
+    const newest = makeNavigableThread("newest", { updatedAt: "2026-06-01T11:00:00.000Z" });
+    const promoted = makeNavigableThread("promoted", { updatedAt: "2026-06-01T10:00:00.000Z" });
+    const draftId = "draft-1" as DraftId;
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: { kind: "draft", draftId },
+        visibleThreads: [newest, promoted],
+        draftThreadsById: {
+          [draftId]: {
+            environmentId: localEnvironmentId,
+            projectId: ProjectId.make("project-a"),
+            promotedTo: null,
+          },
+        },
+        hasDraftContent: () => true,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({ kind: "draft", draftId });
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: { kind: "draft", draftId },
+        visibleThreads: [newest, promoted],
+        draftThreadsById: {
+          [draftId]: {
+            environmentId: localEnvironmentId,
+            projectId: ProjectId.make("project-a"),
+            promotedTo: null,
+          },
+        },
+        hasDraftContent: () => false,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: newest.id },
+    });
+
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: { kind: "draft", draftId },
+        visibleThreads: [newest, promoted],
+        draftThreadsById: {
+          [draftId]: {
+            environmentId: localEnvironmentId,
+            projectId: ProjectId.make("project-a"),
+            promotedTo: { environmentId: localEnvironmentId, threadId: promoted.id },
+          },
+        },
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: promoted.id },
+    });
+
+    // Finalized promoted draft: deleted from draftThreadsById, still tracked in promotedDraftRedirects.
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: { kind: "draft", draftId },
+        visibleThreads: [newest, promoted],
+        draftThreadsById: {},
+        promotedDraftRedirects: {
+          [draftId]: { environmentId: localEnvironmentId, threadId: promoted.id },
+        },
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: promoted.id },
+    });
+
+    // Draft moved to a different project falls back instead of jumping cross-project.
+    expect(
+      resolveRailNavigationTarget({
+        memberProjectRefs,
+        rememberedTarget: { kind: "draft", draftId },
+        visibleThreads: [newest],
+        draftThreadsById: {
+          [draftId]: {
+            environmentId: localEnvironmentId,
+            projectId: ProjectId.make("project-other"),
+            promotedTo: null,
+          },
+        },
+        hasDraftContent: () => true,
+        sortOrder: "updated_at",
+        now,
+      }),
+    ).toEqual({
+      kind: "thread",
+      threadRef: { environmentId: localEnvironmentId, threadId: newest.id },
+    });
   });
 });

@@ -1,7 +1,13 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { reconcileProjectRailVisibility, useProjectRailStore } from "./projectRailStore";
+import {
+  clearRememberedProjectRailTargets,
+  getRememberedProjectRailTarget,
+  reconcileProjectRailVisibility,
+  rememberProjectRailTarget,
+  useProjectRailStore,
+} from "./projectRailStore";
 
 const local = EnvironmentId.make("rail-local");
 const remote = EnvironmentId.make("rail-remote");
@@ -174,6 +180,24 @@ describe("project rail visibility", () => {
       expect(useProjectRailStore.getState().byEnvironment[local]?.collapsed).toBeUndefined();
     } finally {
       useProjectRailStore.setState(previous);
+    }
+  });
+
+  it("remembers the last focused target per rail project in memory without touching storage", () => {
+    using writes = vi.spyOn(useProjectRailStore.persist.getOptions().storage!, "setItem");
+    clearRememberedProjectRailTargets();
+    try {
+      const target = {
+        kind: "thread" as const,
+        environmentId: local,
+        threadId: ThreadId.make("thread-2"),
+      };
+      rememberProjectRailTarget("rail-local:proj-a", target);
+      expect(getRememberedProjectRailTarget("rail-local:proj-a")).toEqual(target);
+      expect(getRememberedProjectRailTarget("rail-local:proj-b")).toBeUndefined();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      clearRememberedProjectRailTargets();
     }
   });
 });
